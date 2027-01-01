@@ -1245,6 +1245,65 @@ TEST_P(seastore_test_t, omap_test_simple)
   });
 }
 
+// Regression test for SeaStore::Shard::omaptree_clone() pagination:
+// cloning an object with more omap keys than omap_list_config_t::max_result_size
+// (128) must advance the listing cursor across batches rather than looping
+// indefinitely on the first batch.
+TEST_P(seastore_test_t, clone_multi_batch_omap)
+{
+  run_async([this] {
+    auto &test_obj = get_object(make_oid(0));
+    auto check_all_omap = [this](object_state_t &obj) {
+      auto kvs = obj.get_omaps(*sharded_seastore, std::string());
+      EXPECT_EQ(kvs.size(), obj.omap.size());
+      EXPECT_EQ(kvs, obj.omap);
+    };
+
+    test_obj.write(*sharded_seastore, 0, 4096, 'a');
+
+    // First test exact batch boundary (128 keys), then multi-batch (300 keys).
+    for (int batch_target : {128, 300}) {
+      {
+        CTransaction t;
+        std::map<std::string, bufferlist> kvs;
+        for (int i = static_cast<int>(test_obj.omap.size()); i < batch_target; ++i) {
+          char buf[32];
+          snprintf(buf, sizeof(buf), "key_%04d", i);
+          bufferlist val;
+          val.append(std::string(64, static_cast<char>('a' + (i % 26))));
+          kvs[buf] = std::move(val);
+        }
+        test_obj.set_omaps(t, kvs);
+        do_transaction(std::move(t));
+      }
+
+      auto snap = static_cast<snapid_t>(batch_target);
+      auto clone_obj = test_obj.clone(*sharded_seastore, snap);
+      clone_obj.omap = test_obj.omap;
+
+      check_all_omap(test_obj);
+      check_all_omap(clone_obj);
+
+      // Mutating head after clone must not alter the cloned omap keys.
+      bufferlist updated;
+      updated.append(std::string(64, 'Z'));
+      test_obj.set_omap(*sharded_seastore, "key_0000", std::move(updated));
+      check_all_omap(test_obj);
+      check_all_omap(clone_obj);
+
+      restart();
+      coll = sharded_seastore->open_collection(coll_name).get();
+      ASSERT_TRUE(coll);
+      check_all_omap(test_obj);
+      check_all_omap(clone_obj);
+
+      clone_obj.remove(*sharded_seastore);
+    }
+
+    remove_object(test_obj);
+  });
+}
+
 // After a clone, the next write to the head moves its omap tree to new
 // laddrs (TransactionManager::move_region). Only a root loaded by laddr is
 // in the laddr index, so the moved root is not in it until it is loaded
